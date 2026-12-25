@@ -343,7 +343,7 @@
     const GAS_KEY = 'bsbbcg_gas_url_v1';
     const AUTH_KEY = 'bsbbcg_auth_passwords_v1';
     // Dán URL Web App (kết thúc /exec) để mọi máy dùng chung. Để trống = demo trên từng máy.
-    const API_URL = 'https://script.google.com/macros/s/AKfycbxqaklp1L1DOE6IqzvvvEzqLjUHX9DlacYuQ4tVGb6FXD9PqqVLncv-MA3QW1ErAILM/exec';
+    const API_URL = 'https://script.google.com/macros/s/AKfycbxt2IQ6qoVS8-XkcO6HUK_soPOgNwhgHl00keFi4_Z2qMsS52_UOKeBXOtiOjD2MfXz/exec';
     const isoOf = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
     const TODAY_ISO = isoOf(new Date());
     const viToday = () => new Date().toLocaleDateString('vi-VN');
@@ -1023,7 +1023,7 @@
     function syncDrivePush() {
       if (!online()) return showToast('Chưa có URL Apps Script.');
       if (appState.role !== 'admin') return showToast('Chỉ Quản trị viên được đẩy dữ liệu.');
-      cloud('push', { data: { ...JSON.parse(shared()), rev: serverRev } }).then(ok => ok && showToast('Đã lưu lên máy chủ'));
+      cloud('push', { force: true }).then(ok => ok && showToast('Đã lưu lên máy chủ'));
     }
     function syncDrivePull() {
       if (!online()) return showToast('Chưa có URL Apps Script.');
@@ -1052,20 +1052,37 @@
       lastShared = shared();
       saveState(); renderAll();
     }
-    async function cloud(action, extra = {}) {
+    // Gửi lần lượt từng yêu cầu để các lần lưu không đè nhau
+    let queue = Promise.resolve();
+    function cloud(action, extra = {}) {
+      const run = queue.then(() => send(action, extra));
+      queue = run.catch(() => {});
+      return run;
+    }
+    const unsaved = () => appState.role === 'admin' && lastShared !== '' && shared() !== lastShared;
+    async function send(action, { force, ...extra }) {
+      if (action !== 'push' && unsaved()) await send('push', {});
+      if (action === 'push' && !force && !unsaved()) return true;
+      const sent = shared();
+      if (action === 'push') extra.data = { ...JSON.parse(sent), rev: serverRev };
       try {
         const out = await api({ action, token, ...extra });
-        if (out.ok) { applyData(out.data); if (out.warning && appState.role === 'admin') showToast(out.warning); return true; }
-        if (out.error === 'STALE') { await cloud('pull'); showToast('Người khác vừa sửa dữ liệu. Đã tải bản mới, hãy thao tác lại.'); return false; }
+        if (out.ok) {
+          if (action === 'push' && shared() !== sent) { serverRev = out.data.rev; lastShared = sent; schedulePush(); } // có sửa thêm trong lúc gửi
+          else applyData(out.data);
+          if (out.warning && appState.role === 'admin') showToast(out.warning);
+          return true;
+        }
+        if (out.error === 'STALE') { lastShared = ''; await send('pull', {}); showToast('Người khác vừa sửa dữ liệu. Đã tải bản mới, hãy thao tác lại.'); return false; }
         showToast(out.error);
         if (out.error.startsWith('Phiên')) logout();
       } catch (e) { showToast('Không kết nối được máy chủ.'); }
       return false;
     }
     function schedulePush() {
-      if (!token || !online() || appState.role !== 'admin' || shared() === lastShared) return;
+      if (!token || !online() || !unsaved()) return;
       clearTimeout(pushTimer);
-      pushTimer = setTimeout(() => cloud('push', { data: { ...JSON.parse(shared()), rev: serverRev } }), 600);
+      pushTimer = setTimeout(() => cloud('push'), 600);
     }
     async function serverLogin() {
       const val = id => document.getElementById(id).value.trim();
@@ -1078,8 +1095,12 @@
         closeModal();
         const hasLocal = appState.tasks.length || appState.directives.length || appState.notes.length || appState.polls.length;
         localStorage.setItem(STATE_KEY + '_backup', JSON.stringify(appState));
-        if (out.data.rev === 0 && out.role === 'admin' && hasLocal) syncDrivePush(); // máy chủ còn trống: đưa dữ liệu máy này lên
-        else applyData(out.data);
+        if (out.fresh && out.role === 'admin' && hasLocal) { // máy chủ còn trống: đưa dữ liệu máy này lên, giữ cả file Drive
+          serverRev = out.data.rev;
+          appState.directives = [...out.data.directives, ...appState.directives.filter(d => !out.data.directives.some(x => x.id === d.id))];
+          renderAll();
+          cloud('push', { force: true });
+        } else applyData(out.data);
         if (out.warning && out.role === 'admin') showToast(out.warning);
       } catch (e) { showToast('Không kết nối được máy chủ. Kiểm tra URL /exec.'); }
     }
